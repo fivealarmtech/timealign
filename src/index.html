@@ -93,6 +93,9 @@
         <label>Temperature <span><input id="temp" type="number" step="1" value="72"> <select id="tUnit"><option>°F</option><option>°C</option></select></span></label>
         <label>Humidity (%) <input id="rh" type="number" min="0" max="100" value="45"></label>
         <label>Distances in <select id="dUnit"><option>ft</option><option>m</option></select></label>
+        <label title="Used to show delays in samples; set automatically from the output device">Console sample rate <select id="consoleRate">
+          <option value="44100">44.1 kHz</option><option value="48000">48 kHz</option><option value="88200">88.2 kHz</option>
+          <option value="96000">96 kHz</option><option value="192000">192 kHz</option></select></label>
       </div>
       <div class="hint" id="cInfo"></div>
       <label class="chk"><input type="checkbox" id="showAdj"> Also give delays for show conditions (hot, full room)</label>

@@ -8,6 +8,7 @@
   const ROLES = { main: 'Main', sub: 'Sub', fill: 'Delay / fill', other: 'Other' };
   const ALL_IDS = Array.from({ length: TA.MAX_ZONES + 1 }, (_, i) => i);   // 0 = manual noise, 1..16 zones
   const dbToGain = (db) => Math.pow(10, db / 20);
+  const khz = (r) => String(+(r / 1000).toFixed(1)).replace(/\.0$/, '') + 'k';
   const fix = (v, d = 2) => (v >= 0 ? '' : '−') + Math.abs(v).toFixed(d);
   const fixS = (v, d = 2) => (v > 0 ? '+' : v < 0 ? '−' : '±') + Math.abs(v).toFixed(d);
 
@@ -21,7 +22,7 @@
     ],
     outId: '', inId: '', micCh: 1, refMode: 'internal', refOut: 2, level: -18, xo: 100, haas: 5,
     temp: 72, tUnit: '°F', rh: 45, showAdj: false, showTemp: 82, showRh: 60, dUnit: 'ft', calcDist: 40,
-    speed: 6, manCh: '1,2', posName: 'Position 1', avgSub: true,
+    speed: 6, manCh: '1,2', posName: 'Position 1', avgSub: true, consoleRate: 48000,
   };
   let S = load();
   function load() {
@@ -243,8 +244,11 @@
     if (!nat.seqSent) { for (const id of ALL_IDS) natPost({ cmd: 'seq', id, data: f32b64(TA.getSequence(id).x) }); nat.seqSent = true; }
     E.an = new TA.Analyzer({ candidates: ALL_IDS, useRef: !!ref });
     if (playback) $('#outInfo').innerHTML = `<b>${esc(r.outName || '')}</b>: ${E.nOut} output channel${E.nOut === 1 ? '' : 's'}`;
-    $('#ctxInfo').innerHTML = `48 kHz · ${esc(r.inName || '')}: mic on input ${r.micCh} of ${E.inCh}` + (ref ? `, loop-back on ${ref}` : '') +
-      (playback ? ` · ${esc(r.outName || '')}: ${E.nOut} outputs` : '') + ' · native Core Audio';
+    const inR = r.inRate || FS, outR = r.outRate || FS;
+    if (playback && r.outRate && Math.abs(r.outRate - S.consoleRate) > 1) { S.consoleRate = Math.round(r.outRate); save(); $('#consoleRate').value = String(S.consoleRate); updateCond(); renderResults(); }
+    $('#ctxInfo').innerHTML = `${esc(r.inName || '')} @ ${khz(inR)}Hz: mic on input ${r.micCh} of ${E.inCh}` + (ref ? `, loop-back on ${ref}` : '') +
+      (playback ? ` · ${esc(r.outName || '')} @ ${khz(outR)}Hz: ${E.nOut} outputs` : '') +
+      (Math.abs(inR - FS) > 1 || Math.abs(outR - FS) > 1 ? ' · converted internally (devices stay at their own rate)' : '') + ' · native Core Audio';
     $('#audioCfg').hidden = false;
     $('#startBtn').textContent = 'Restart audio';
     $('#startBtn').classList.remove('primary');
@@ -709,7 +713,7 @@
       let s = changed ? `change ${fixS(r.add)} ms · ${r.why}` : 'already aligned ✓';
       if (neg) s = `needs ${fix(r.setTo)} ms: this speaker already arrives late here. Re-measure where it overlaps the mains, or delay the mains instead.`;
       if (r.setShow != null && !neg) s += ` · show: ${Math.max(0, r.setShow).toFixed(2)} ms`;
-      const samples = !neg ? ` · ${Math.round(Math.max(0, r.setTo) * FS / 1000)} smp @48k` : '';
+      const samples = !neg ? ` · ${Math.round(Math.max(0, r.setTo) * S.consoleRate / 1000)} smp @${khz(S.consoleRate)}` : '';
       cards.push(`<div class="t ${cls}"><div class="n">${esc(r.cfg.name)} · ${ROLES[r.cfg.role] || ''}</div><div class="v">${v}</div>` +
         `<div class="s">${s}${samples}</div>${r.pol < 0 ? '<div class="s warn"><b>Invert polarity</b> on this output</div>' : ''}` +
         (changed && !neg ? `<button data-apply="${r.id}" data-v="${Math.max(0, r.setTo).toFixed(2)}" style="margin-top:6px;font-size:12px;padding:3px 8px">Mark as entered</button>` : '') + `</div>`);
@@ -761,7 +765,7 @@
       `Conditions: ${S.temp}${S.tUnit}, ${S.rh}% RH (c = ${plan.c.toFixed(1)} m/s)` + (S.showAdj ? ` · show: ${S.showTemp}${S.tUnit}, ${S.showRh}%` : ''), ''];
     for (const r of plan.rows) {
       let l = `${r.cfg.name.padEnd(14)} ${(ROLES[r.cfg.role] || '').padEnd(12)} arrival ${fix(r.rel).padStart(8)} ms`;
-      if (r.setTo != null) l += `  SET ${Math.max(0, r.setTo).toFixed(2)} ms (${fixS(r.add)})` + (r.pol < 0 ? ' POLARITY INVERT' : '');
+      if (r.setTo != null) l += `  SET ${Math.max(0, r.setTo).toFixed(2)} ms = ${Math.round(Math.max(0, r.setTo) * S.consoleRate / 1000)} smp @${khz(S.consoleRate)} (${fixS(r.add)})` + (r.pol < 0 ? ' POLARITY INVERT' : '');
       if (r.setShow != null) l += `  show ${Math.max(0, r.setShow).toFixed(2)} ms`;
       lines.push(l);
     }
@@ -974,7 +978,7 @@
 
   function syncInputs() {
     for (const k of ['xo', 'haas', 'temp', 'rh', 'showTemp', 'showRh', 'calcDist', 'manCh', 'posName', 'refOut', 'level']) { const el = $('#' + k); if (el) el.value = S[k]; }
-    $('#tUnit').value = S.tUnit; $('#dUnit').value = S.dUnit; $('#speed').value = String(S.speed);
+    $('#tUnit').value = S.tUnit; $('#dUnit').value = S.dUnit; $('#consoleRate').value = String(S.consoleRate); $('#speed').value = String(S.speed);
     $('#micCh').value = String(S.micCh); $('#refMode').value = S.refMode; $('#refOutLbl').hidden = S.refMode !== 'loop';
     $('#showAdj').checked = !!S.showAdj; $('#showRow').hidden = !S.showAdj; $('#avgSub').checked = !!S.avgSub;
     setRole(S.role, true); setMode(S.mode); updateCond();
@@ -986,7 +990,7 @@
       (S.showAdj ? ` · show: ${cShow().toFixed(1)} m/s (delays ×${(c / cShow()).toFixed(4)})` : '');
     const d = +S.calcDist || 0, m = S.dUnit === 'ft' ? d / 3.28084 : d;
     const ms = m / c * 1000;
-    let out = `${d} ${S.dUnit} → <b>${ms.toFixed(2)} ms</b> (${Math.round(ms * FS / 1000)} samples @48k)`;
+    let out = `${d} ${S.dUnit} → <b>${ms.toFixed(2)} ms</b> (${Math.round(ms * S.consoleRate / 1000)} samples @${khz(S.consoleRate)})`;
     if (S.haas > 0) out += `<br>+ ${S.haas} ms precedence → <b>${(ms + +S.haas).toFixed(2)} ms</b>`;
     if (S.showAdj) out += `<br>at show conditions → <b>${(m / cShow() * 1000).toFixed(2)} ms</b>`;
     $('#calcOut').innerHTML = out;
@@ -1073,6 +1077,7 @@
       }
       save(); updateCond(); renderResults();
     };
+    $('#consoleRate').onchange = () => { S.consoleRate = +$('#consoleRate').value; save(); updateCond(); renderResults(); };
     $('#dUnit').onchange = () => { S.dUnit = $('#dUnit').value; save(); updateCond(); renderResults(); };
     $('#showAdj').onchange = () => { S.showAdj = $('#showAdj').checked; $('#showRow').hidden = !S.showAdj; save(); updateCond(); renderResults(); };
     $('#avgSub').onchange = () => { S.avgSub = $('#avgSub').checked; save(); renderResults(); };

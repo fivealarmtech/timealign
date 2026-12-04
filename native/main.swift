@@ -98,9 +98,9 @@ func check(_ st: OSStatus, _ what: String) throws {
     if st != noErr { throw AudioError(msg: "\(what) failed (Core Audio error \(st))") }
 }
 
-func floatFormat(_ channels: Int) -> AudioStreamBasicDescription {
+func floatFormat(_ channels: Int, rate: Double = SR) -> AudioStreamBasicDescription {
     return AudioStreamBasicDescription(
-        mSampleRate: SR, mFormatID: kAudioFormatLinearPCM,
+        mSampleRate: rate, mFormatID: kAudioFormatLinearPCM,
         mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
         mBytesPerPacket: 4, mFramesPerPacket: 1, mBytesPerFrame: 4,
         mChannelsPerFrame: UInt32(channels), mBitsPerChannel: 32, mReserved: 0)
@@ -245,7 +245,8 @@ final class Recorder {
     var ref = -1
     let maxFrames = 8192
     var abl: UnsafeMutableAudioBufferListPointer? = nil
-    let ringSize = 48000 * 8
+    let ringSize = 192000 * 6
+    var deviceRate: Double = SR
     let ringMic: UnsafeMutablePointer<Float>
     let ringRef: UnsafeMutablePointer<Float>
     let lock: UnsafeMutablePointer<os_unfair_lock>
@@ -272,12 +273,13 @@ final class Recorder {
         try check(AudioUnitGetProperty(u, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 1, &dfmt, &sz), "Reading the input format")
         inCh = Int(dfmt.mChannelsPerFrame)
         if inCh < 1 { throw AudioError(msg: "That device has no inputs.") }
-        if abs(dfmt.mSampleRate - SR) > 1 {
-            throw AudioError(msg: "The input device is running at \(Int(dfmt.mSampleRate)) Hz. Set it to 48 kHz (Dante Controller for DVS, or Audio MIDI Setup).")
-        }
+        // Capture at whatever rate the device runs (44.1 / 48 / 88.2 / 96 / 192 kHz);
+        // the bridge converts to the 48 kHz analysis rate.
+        deviceRate = dfmt.mSampleRate > 1000 ? dfmt.mSampleRate : nominalRate(device)
+        if deviceRate < 8000 || deviceRate > 400000 { throw AudioError(msg: "The input device reports an unusable sample rate (\(Int(deviceRate)) Hz).") }
         mic = max(0, min(inCh - 1, micCh))
         ref = refCh >= 0 && refCh < inCh ? refCh : -1
-        var cfmt = floatFormat(inCh)
+        var cfmt = floatFormat(inCh, rate: deviceRate)
         try check(AudioUnitSetProperty(u, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1, &cfmt,
                                        UInt32(MemoryLayout<AudioStreamBasicDescription>.size)), "Setting the input format")
         var maxF = UInt32(maxFrames)
@@ -657,6 +659,48 @@ func qrDataURL(_ text: String) -> String {
     return "data:image/png;base64," + png.base64EncodedString()
 }
 
+// MARK: - Sample-rate conversion (device rate -> 48 kHz analysis rate)
+// Apple's mastering-quality converter. Its delay is the same for every speaker measured,
+// so it cancels out of the alignment results.
+final class Resampler {
+    let conv: AVAudioConverter
+    let inFmt: AVAudioFormat
+    let outFmt: AVAudioFormat
+    init?(from rate: Double) {
+        guard let i = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 2, interleaved: false),
+              let o = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: SR, channels: 2, interleaved: false),
+              let c = AVAudioConverter(from: i, to: o) else { return nil }
+        c.sampleRateConverterQuality = AVAudioQuality.max.rawValue
+        c.sampleRateConverterAlgorithm = AVSampleRateConverterAlgorithm_Mastering
+        conv = c; inFmt = i; outFmt = o
+    }
+    func process(_ mic: [Float], _ ref: [Float]) -> ([Float], [Float]) {
+        let n = mic.count
+        guard n > 0, let inBuf = AVAudioPCMBuffer(pcmFormat: inFmt, frameCapacity: AVAudioFrameCount(n)),
+              let inData = inBuf.floatChannelData else { return ([], []) }
+        inBuf.frameLength = AVAudioFrameCount(n)
+        let a = inData[0], b = inData[1]
+        for k in 0..<n { a[k] = mic[k]; b[k] = ref[k] }
+        let cap = AVAudioFrameCount(Double(n) * SR / inFmt.sampleRate) + 256
+        guard let outBuf = AVAudioPCMBuffer(pcmFormat: outFmt, frameCapacity: cap) else { return ([], []) }
+        let given = Flag()
+        var err: NSError? = nil
+        let st = conv.convert(to: outBuf, error: &err) { _, status in
+            if given.value { status.pointee = .noDataNow; return nil }
+            given.value = true
+            status.pointee = .haveData
+            return inBuf
+        }
+        if st == .error { return ([], []) }
+        let m = Int(outBuf.frameLength)
+        guard m > 0, let outData = outBuf.floatChannelData else { return ([], []) }
+        let x = outData[0], y = outData[1]
+        var om = [Float](repeating: 0, count: m), orf = [Float](repeating: 0, count: m)
+        for k in 0..<m { om[k] = x[k]; orf[k] = y[k] }
+        return (om, orf)
+    }
+}
+
 // MARK: - Bridge between the web UI and Core Audio
 
 @MainActor
@@ -670,6 +714,10 @@ final class Bridge: NSObject, WKScriptMessageHandler {
     var pendingOpen: [String: Any]? = nil
     var server: RemoteServer? = nil
     var certs = CertManager()
+    var resampler: Resampler? = nil
+    var accMic: [Float] = []
+    var accRef: [Float] = []
+    var outFrame: Int64 = 0
     var remoteActive = false
 
     override init() {
@@ -753,6 +801,7 @@ final class Bridge: NSObject, WKScriptMessageHandler {
 
     func closeAudio() {
         timer?.invalidate(); timer = nil
+        resampler = nil; accMic.removeAll(); accRef.removeAll()
         player?.close(); player = nil
         recorder?.close(); recorder = nil
     }
@@ -787,12 +836,11 @@ final class Bridge: NSObject, WKScriptMessageHandler {
             if wantsRemote { for (k, v) in try startRemote() { result[k] = v } }
             if !outUID.isEmpty {
                 guard let d = devs.first(where: { $0.uid == outUID }), d.outCh > 0 else { throw AudioError(msg: "The output device is no longer available. Press Refresh.") }
-                _ = setNominalRate(d.id, SR)
-                let p = Player()
+                let p = Player()     // plays at 48 kHz; the HAL unit converts to the device's own rate
                 try p.open(device: d.id, channels: d.outCh)
                 for (id, ptr) in seqs { p.setSeq(id, ptr) }
                 player = p
-                result["outCh"] = d.outCh; result["outName"] = d.name
+                result["outCh"] = d.outCh; result["outName"] = d.name; result["outRate"] = nominalRate(d.id)
             }
             if wantsRemote {
                 result["inCh"] = 1; result["inName"] = "iPhone (live over Wi-Fi)"; result["micCh"] = 1; result["remote"] = true
@@ -802,11 +850,13 @@ final class Bridge: NSObject, WKScriptMessageHandler {
             }
             remoteActive = false
             guard let d = devs.first(where: { $0.uid == inUID }), d.inCh > 0 else { throw AudioError(msg: "Choose an input device (your measurement mic).") }
-            _ = setNominalRate(d.id, SR)
             let r = Recorder()
             try r.open(device: d.id, mic: micCh, ref: refCh)
             recorder = r
-            result["inCh"] = r.inCh; result["inName"] = d.name; result["micCh"] = r.mic + 1
+            resampler = abs(r.deviceRate - SR) > 1 ? Resampler(from: r.deviceRate) : nil
+            if abs(r.deviceRate - SR) > 1 && resampler == nil { throw AudioError(msg: "Can't convert \(Int(r.deviceRate)) Hz input to the analysis rate.") }
+            accMic.removeAll(); accRef.removeAll(); outFrame = 0
+            result["inCh"] = r.inCh; result["inName"] = d.name; result["micCh"] = r.mic + 1; result["inRate"] = r.deviceRate
             timer = Timer.scheduledTimer(timeInterval: 0.02, target: self, selector: #selector(Bridge.tick), userInfo: nil, repeats: true)
         } catch let e as AudioError {
             closeAudio(); result = ["ok": false, "error": e.msg]
@@ -848,18 +898,36 @@ final class Bridge: NSObject, WKScriptMessageHandler {
     func drain() {
         guard let r = recorder else { return }
         let w = r.written()
-        if w - r.readIdx > Int64(r.ringSize - 8192) { r.readIdx = w - Int64(chunk * 4) }   // fell behind: skip ahead
-        var sent = 0
-        while w - r.readIdx >= Int64(chunk) && sent < 16 {
-            var m = [Float](repeating: 0, count: chunk), f = [Float](repeating: 0, count: chunk)
-            for k in 0..<chunk {
+        let ratio = SR / r.deviceRate
+        if w - r.readIdx > Int64(r.ringSize - 32768) {            // fell behind: skip ahead (analyzer sees a gap)
+            let skip = (w - Int64(chunk * 8)) - r.readIdx
+            r.readIdx += skip
+            outFrame += Int64(Double(skip) * ratio) + Int64(chunk)
+            accMic.removeAll(); accRef.removeAll()
+        }
+        let avail = Int(min(w - r.readIdx, Int64(Double(chunk * 16) / ratio)))
+        if avail > 0 {
+            var m = [Float](repeating: 0, count: avail), f = [Float](repeating: 0, count: avail)
+            for k in 0..<avail {
                 let j = Int((r.readIdx + Int64(k)) % Int64(r.ringSize))
                 m[k] = r.ringMic[j]; f[k] = r.ringRef[j]
             }
+            r.readIdx += Int64(avail)
+            if let rs = resampler {
+                let (cm, cf) = rs.process(m, f)
+                accMic.append(contentsOf: cm); accRef.append(contentsOf: cf)
+            } else {
+                accMic.append(contentsOf: m); accRef.append(contentsOf: f)
+            }
+        }
+        var sent = 0
+        while accMic.count >= chunk && sent < 24 {
+            let m = Array(accMic[0..<chunk]), f = Array(accRef[0..<chunk])
+            accMic.removeFirst(chunk); accRef.removeFirst(chunk)
             let mb = m.withUnsafeBufferPointer { Data(buffer: $0) }.base64EncodedString()
             let fb = f.withUnsafeBufferPointer { Data(buffer: $0) }.base64EncodedString()
-            js("__native.onChunk(\(r.readIdx),'\(mb)','\(fb)',\(player?.frame ?? 0))")
-            r.readIdx += Int64(chunk)
+            js("__native.onChunk(\(outFrame),'\(mb)','\(fb)',\(player?.frame ?? 0))")
+            outFrame += Int64(chunk)
             sent += 1
         }
     }
